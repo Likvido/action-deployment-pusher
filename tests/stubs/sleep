@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stub sleep for the tests: records the wait in $STUB_DIR/sleeps and moves the fake clock forward instead of waiting.
+clock=$(cat "$STUB_DIR/clock" 2>/dev/null || echo 1764755000)
+echo "$1" >> "$STUB_DIR/sleeps"
+echo $((clock + $1)) > "$STUB_DIR/clock"
