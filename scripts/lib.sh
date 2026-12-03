@@ -315,7 +315,7 @@ update_or_create_file_via_api() {
         fi
 
         if ! wait_before_retry "$attempt" "$deadline" "Push"; then
-            echo "::error::Push of $file_path failed after $attempt attempts in $(($(now_seconds) - start)) seconds, giving up at the time limit of $PUSH_TIME_LIMIT_SECONDS seconds. Last answer: HTTP $RESPONSE_STATUS."
+            echo "::error::Push of $file_path failed after $attempt attempts in $(($(now_seconds) - start)) seconds, giving up: no time left for another attempt within the time limit of $PUSH_TIME_LIMIT_SECONDS seconds. Last answer: HTTP $RESPONSE_STATUS."
             return 1
         fi
         attempt=$((attempt + 1))

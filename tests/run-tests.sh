@@ -329,7 +329,7 @@ assert_eq rc "$RC" 1
 assert_eq "total wait" "$(total_sleep)" 30
 attempts=$(grep -c '^Attempt ' <<< "$OUTPUT")
 assert_eq "attempts after the last wait" "$attempts" $(($(sleeps) + 1))
-assert_output_contains "failed after $attempts attempts in 30 seconds, giving up at the time limit of 30 seconds. Last answer: HTTP 409."
+assert_output_contains "failed after $attempts attempts in 30 seconds, giving up: no time left for another attempt within the time limit of 30 seconds. Last answer: HTTP 409."
 finish_test "retries stop at the time limit, not after a number of attempts"
 
 new_stub time-limit-slow-requests
@@ -340,7 +340,7 @@ PUSH_TIME_LIMIT_SECONDS=30 push
 assert_eq rc "$RC" 1
 assert_eq calls "$(calls)" 2
 assert_eq sleeps "$(sleeps)" 0
-assert_output_contains "failed after 1 attempts in 31 seconds, giving up at the time limit of 30 seconds"
+assert_output_contains "failed after 1 attempts in 31 seconds, giving up: no time left for another attempt within the time limit of 30 seconds"
 finish_test "the time limit counts from the first attempt, requests included"
 
 new_stub backoff-grows
@@ -382,7 +382,7 @@ assert_eq rc "$RC" 1
 assert_eq calls "$(calls)" 2
 assert_eq sleeps "$(sleeps)" 0
 assert_output_contains "GitHub asked to wait 120 seconds (retry-after), longer than the 60 seconds left."
-assert_output_contains "giving up at the time limit of 60 seconds. Last answer: HTTP 503."
+assert_output_contains "giving up: no time left for another attempt within the time limit of 60 seconds. Last answer: HTTP 503."
 finish_test "a retry-after past the time limit stops without waiting"
 
 new_stub retry-after-date
