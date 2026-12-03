@@ -2,8 +2,13 @@
 # Functions used by push-deployment.sh. Kept in their own file so the tests can source them with a stubbed curl.
 
 GITHUB_API="${GITHUB_API_URL:-https://api.github.com}"
-PUSH_MAX_ATTEMPTS="${PUSH_MAX_ATTEMPTS:-20}"
+# A push keeps retrying until this many seconds have passed since its first attempt. A read stops after
+# READ_MAX_ATTEMPTS attempts or at the same time limit, whichever comes first.
+PUSH_TIME_LIMIT_SECONDS="${PUSH_TIME_LIMIT_SECONDS:-600}"
 READ_MAX_ATTEMPTS="${READ_MAX_ATTEMPTS:-5}"
+# Exponential backoff with full jitter: before attempt n+1 wait a random 0 .. min(cap, base * 2^(n-1)) seconds.
+RETRY_BACKOFF_BASE_SECONDS="${RETRY_BACKOFF_BASE_SECONDS:-2}"
+RETRY_BACKOFF_CAP_SECONDS="${RETRY_BACKOFF_CAP_SECONDS:-60}"
 
 # Status, body and headers of the last github_request call.
 RESPONSE_DIR=""
@@ -101,8 +106,71 @@ stop_reason() {
     esac
 }
 
-retry_delay() {
-    echo $((1 + RANDOM % 10))
+now_seconds() {
+    date +%s
+}
+
+# backoff_ceiling ATTEMPT: the longest wait after failed attempt ATTEMPT, base * 2^(ATTEMPT-1) up to the cap.
+backoff_ceiling() {
+    local attempt=$1 ceiling=$RETRY_BACKOFF_BASE_SECONDS i
+    for ((i = 1; i < attempt && ceiling < RETRY_BACKOFF_CAP_SECONDS; i++)); do
+        ceiling=$((ceiling * 2))
+    done
+    if ((ceiling > RETRY_BACKOFF_CAP_SECONDS)); then
+        ceiling=$RETRY_BACKOFF_CAP_SECONDS
+    fi
+    echo "$ceiling"
+}
+
+# backoff_delay ATTEMPT: sets BACKOFF_DELAY to a random 0 .. backoff_ceiling seconds. It sets a variable rather
+# than printing, because once RANDOM is seeded, a command substitution repeats the same draw on every call.
+backoff_delay() {
+    local ceiling
+    ceiling=$(backoff_ceiling "$1")
+    BACKOFF_DELAY=$((RANDOM % (ceiling + 1)))
+}
+
+# The last response's retry-after in seconds, 0 when it has none or it is not a number of seconds.
+retry_after_seconds() {
+    local value
+    value=$(tr -d '\r' < "$RESPONSE_HEADERS_FILE" 2>/dev/null | grep -i '^retry-after:' | tail -n 1 \
+        | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]+$//' || true)
+    if [[ "$value" =~ ^[0-9]{1,6}$ ]]; then
+        echo $((10#$value))
+    else
+        echo 0
+    fi
+}
+
+# wait_before_retry ATTEMPT DEADLINE CONTEXT: sleeps before the next attempt, for the backoff delay of ATTEMPT but
+# at least the last response's retry-after, and adds the wait to TOTAL_WAIT. Returns 1 without sleeping when the
+# time limit (DEADLINE, in epoch seconds) has passed or retry-after asks for a wait past it.
+wait_before_retry() {
+    local attempt=$1 deadline=$2 context=$3 delay retry_after remaining
+    remaining=$((deadline - $(now_seconds)))
+    if ((remaining <= 0)); then
+        return 1
+    fi
+    retry_after=$(retry_after_seconds)
+    if ((retry_after > remaining)); then
+        echo "GitHub asked to wait $retry_after seconds (retry-after), longer than the $remaining seconds left."
+        return 1
+    fi
+    backoff_delay "$attempt"
+    delay=$BACKOFF_DELAY
+    if ((delay < retry_after)); then
+        delay=$retry_after
+    fi
+    if ((delay > remaining)); then
+        delay=$remaining
+    fi
+    if ((retry_after > 0)); then
+        echo "$context failed, retrying in $delay seconds (retry-after: $retry_after)..."
+    else
+        echo "$context failed, retrying in $delay seconds..."
+    fi
+    sleep "$delay"
+    TOTAL_WAIT=$((TOTAL_WAIT + delay))
 }
 
 contents_url() {
@@ -175,20 +243,19 @@ get_file_via_api() {
 # does not, 2 when GitHub's answer does not tell.
 file_exists_via_api() {
     local file_path=$1 token=$2
-    local attempt=1 rc delay
+    local attempt=1 rc deadline
+    deadline=$(($(now_seconds) + PUSH_TIME_LIMIT_SECONDS))
+    TOTAL_WAIT=0
     while true; do
         rc=0
         get_file_via_api "$file_path" "$token" || rc=$?
         if [[ $rc -ne 3 ]]; then
             return $rc
         fi
-        if [[ $attempt -ge $READ_MAX_ATTEMPTS ]]; then
+        if [[ $attempt -ge $READ_MAX_ATTEMPTS ]] || ! wait_before_retry "$attempt" "$deadline" "Reading $file_path"; then
             echo "Reading $file_path failed after $attempt attempts, giving up."
             return 2
         fi
-        delay=$(retry_delay)
-        echo "Reading $file_path failed, retrying in $delay seconds..."
-        sleep "$delay"
         attempt=$((attempt + 1))
     done
 }
@@ -212,14 +279,18 @@ build_request_body() {
 }
 
 # update_or_create_file_via_api PATH CONTENT TOKEN: writes the file on main. Retries only failures a new attempt
-# can fix; returns 1 at once on any other failure, such as 403 or 429.
+# can fix, with backoff, until PUSH_TIME_LIMIT_SECONDS have passed; returns 1 at once on any other failure, such as
+# 403 or 429.
 update_or_create_file_via_api() {
     local file_path=$1 new_content=$2 token=$3
-    local attempt=1 rc delay encoded_content request_body
+    local attempt=1 rc encoded_content request_body start deadline
     encoded_content=$(echo -n "$new_content" | base64 -w 0)
+    start=$(now_seconds)
+    deadline=$((start + PUSH_TIME_LIMIT_SECONDS))
+    TOTAL_WAIT=0
 
     while true; do
-        echo "Attempt $attempt of $PUSH_MAX_ATTEMPTS"
+        echo "Attempt $attempt ($(($(now_seconds) - start)) of $PUSH_TIME_LIMIT_SECONDS seconds used)"
 
         # A 404 means the file is new and is created without a SHA.
         rc=0
@@ -233,7 +304,7 @@ update_or_create_file_via_api() {
             request_body=$(build_request_body "$encoded_content" "$FILE_SHA")
             github_request PUT "$(contents_url "$file_path")" "Authorization: token ${token}" "$request_body"
             if [[ "$RESPONSE_STATUS" == "200" || "$RESPONSE_STATUS" == "201" ]]; then
-                echo "Push successful."
+                echo "Push successful on attempt $attempt, after waiting $TOTAL_WAIT seconds in total ($(($(now_seconds) - start)) seconds since the first attempt)."
                 return 0
             fi
             log_failed_response "Pushing $file_path"
@@ -243,14 +314,10 @@ update_or_create_file_via_api() {
             fi
         fi
 
-        if [[ $attempt -ge $PUSH_MAX_ATTEMPTS ]]; then
-            echo "::error::Push of $file_path failed after $PUSH_MAX_ATTEMPTS attempts, giving up. Last answer: HTTP $RESPONSE_STATUS."
+        if ! wait_before_retry "$attempt" "$deadline" "Push"; then
+            echo "::error::Push of $file_path failed after $attempt attempts in $(($(now_seconds) - start)) seconds, giving up: no time left for another attempt within the time limit of $PUSH_TIME_LIMIT_SECONDS seconds. Last answer: HTTP $RESPONSE_STATUS."
             return 1
         fi
-
-        delay=$(retry_delay)
-        echo "Push failed, retrying in $delay seconds..."
-        sleep "$delay"
         attempt=$((attempt + 1))
     done
 }

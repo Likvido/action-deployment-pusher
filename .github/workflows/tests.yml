@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
 
       - name: ShellCheck
-        run: shellcheck -x scripts/*.sh tests/run-tests.sh tests/stubs/curl
+        run: shellcheck -x scripts/*.sh tests/run-tests.sh tests/stubs/*
 
       - name: Run tests
         run: bash tests/run-tests.sh

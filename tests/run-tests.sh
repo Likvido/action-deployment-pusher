@@ -30,6 +30,20 @@ queue() {
     printf '%s' "${3-}" > "$r.headers"
 }
 
+# slow SECONDS: the last queued response takes SECONDS on the fake clock.
+slow() {
+    echo "$1" > "$STUB_DIR/responses/$QUEUED.seconds"
+}
+
+# queue_conflicts N: N attempts that each read the file and get a 409 on the push.
+queue_conflicts() {
+    local i
+    for ((i = 0; i < $1; i++)); do
+        queue 200 "$(file_body abc old)"
+        queue 409 "$(error_body "$PATH_A is at def but expected abc")"
+    done
+}
+
 # queue_curl_error EXIT_CODE: no HTTP response, as when the connection fails.
 queue_curl_error() {
     QUEUED=$((QUEUED + 1))
@@ -55,7 +69,8 @@ error_body() {
 
 PUT_OK='{"commit":{"sha":"c1"}}'
 
-# run_lib COMMAND...: runs a lib.sh function in a subshell with the stub curl and a recording sleep.
+# run_lib COMMAND...: runs a lib.sh function in a subshell with the stub curl, sleep and date (a fake clock that
+# only sleep and slow responses move). Set TEST_RANDOM_SEED to make the backoff's random waits repeatable.
 run_lib() {
     OUTPUT=$(
         exec 2>&1
@@ -65,7 +80,9 @@ run_lib() {
         source "$SCRIPTS_DIR/lib.sh"
         REPO_OWNER=Likvido
         REPO_NAME=Likvido.Kubernetes
-        sleep() { echo "$1" >> "$STUB_DIR/sleeps"; }
+        if [[ -n "${TEST_RANDOM_SEED-}" ]]; then
+            RANDOM=$TEST_RANDOM_SEED
+        fi
         "$@"
         rc=$?
         cleanup_response_files
@@ -80,6 +97,15 @@ calls() {
 
 sleeps() {
     if [[ -f "$STUB_DIR/sleeps" ]]; then wc -l < "$STUB_DIR/sleeps" | tr -d ' '; else echo 0; fi
+}
+
+# sleep_n N: the Nth wait.
+sleep_n() {
+    sed -n "${1}p" "$STUB_DIR/sleeps" 2>/dev/null
+}
+
+total_sleep() {
+    if [[ -f "$STUB_DIR/sleeps" ]]; then awk '{ s += $1 } END { print s + 0 }' "$STUB_DIR/sleeps"; else echo 0; fi
 }
 
 # --- Assertions ------------------------------------------------------------------------------------------------
@@ -145,7 +171,9 @@ assert_call 1 "GET $CONTENTS_URL?ref=main"
 assert_call 2 "PUT $CONTENTS_URL sha=abc"
 assert_eq content "$(jq -r .content "$STUB_DIR/request-2.json" | base64 -d)" "new content"
 assert_eq message "$(jq -r .message "$STUB_DIR/request-2.json")" "Update app in the staging environment to registry/app:2"
-assert_output_contains "Push successful."
+assert_eq sleeps "$(sleeps)" 0
+assert_output_contains "Attempt 1 (0 of 600 seconds used)"
+assert_output_contains "Push successful on attempt 1, after waiting 0 seconds in total (0 seconds since the first attempt)."
 finish_test "update of an existing file (200)"
 
 new_stub create-201
@@ -294,19 +322,114 @@ assert_eq rc "$RC" 1
 assert_eq calls "$(calls)" 1
 finish_test "a 200 read without a SHA stops"
 
-new_stub exhausted
-queue 200 "$(file_body abc old)"
-queue 409 "$(error_body 'does not match')"
-queue 503 "$(error_body 'Service unavailable')"
-queue 200 "$(file_body abc old)"
-queue 500 "$(error_body 'Server Error')"
-PUSH_MAX_ATTEMPTS=3 push
+new_stub time-limit
+queue_conflicts 60
+PUSH_TIME_LIMIT_SECONDS=30 TEST_RANDOM_SEED=7 push
 assert_eq rc "$RC" 1
-assert_eq calls "$(calls)" 5
-assert_eq sleeps "$(sleeps)" 2
-assert_output_contains "Attempt 3 of 3"
-assert_output_contains "failed after 3 attempts, giving up. Last answer: HTTP 500."
-finish_test "retries stop after the last attempt"
+assert_eq "total wait" "$(total_sleep)" 30
+attempts=$(grep -c '^Attempt ' <<< "$OUTPUT")
+assert_eq "attempts after the last wait" "$attempts" $(($(sleeps) + 1))
+assert_output_contains "failed after $attempts attempts in 30 seconds, giving up: no time left for another attempt within the time limit of 30 seconds. Last answer: HTTP 409."
+finish_test "retries stop at the time limit, not after a number of attempts"
+
+new_stub time-limit-slow-requests
+queue 200 "$(file_body abc old)"
+queue 409 "$(error_body 'is at def but expected abc')"
+slow 31
+PUSH_TIME_LIMIT_SECONDS=30 push
+assert_eq rc "$RC" 1
+assert_eq calls "$(calls)" 2
+assert_eq sleeps "$(sleeps)" 0
+assert_output_contains "failed after 1 attempts in 31 seconds, giving up: no time left for another attempt within the time limit of 30 seconds"
+finish_test "the time limit counts from the first attempt, requests included"
+
+new_stub backoff-grows
+queue_conflicts 39
+queue 200 "$(file_body abc old)"
+queue 200 "$PUT_OK"
+PUSH_TIME_LIMIT_SECONDS=100000 TEST_RANDOM_SEED=11 push
+assert_eq rc "$RC" 0
+assert_eq sleeps "$(sleeps)" 39
+for n in 1 2 3 4 5 6 7 20 39; do
+    ceiling=$(( n >= 6 ? 60 : 2 << (n - 1) ))
+    (( $(sleep_n "$n") <= ceiling )) || fail "wait $n: $(sleep_n "$n") is above $ceiling"
+done
+late_max=$(sed -n '6,39p' "$STUB_DIR/sleeps" | sort -n | tail -n 1)
+(( late_max > 32 )) || fail "waits after attempt 6 never went above 32 seconds (max $late_max)"
+finish_test "the wait grows with each attempt and stays under the cap"
+
+new_stub retry-after
+queue 200 "$(file_body abc old)"
+queue 409 "$(error_body 'is at def but expected abc')" $'retry-after: 5'
+queue 200 "$(file_body def old)"
+queue 409 "$(error_body 'is at ghi but expected def')" $'Retry-After: 7'
+queue 200 "$(file_body ghi old)"
+queue 200 "$PUT_OK"
+push
+assert_eq rc "$RC" 0
+assert_eq "wait 1" "$(sleep_n 1)" 5
+assert_eq "wait 2" "$(sleep_n 2)" 7
+assert_output_contains "Push failed, retrying in 5 seconds (retry-after: 5)..."
+assert_output_contains "Attempt 3 (12 of 600 seconds used)"
+assert_output_contains "Push successful on attempt 3, after waiting 12 seconds in total (12 seconds since the first attempt)."
+finish_test "retry-after is honoured and the success line reports attempts and total wait"
+
+new_stub retry-after-past-limit
+queue 200 "$(file_body abc old)"
+queue 503 "$(error_body 'Service unavailable')" $'retry-after: 120'
+PUSH_TIME_LIMIT_SECONDS=60 push
+assert_eq rc "$RC" 1
+assert_eq calls "$(calls)" 2
+assert_eq sleeps "$(sleeps)" 0
+assert_output_contains "GitHub asked to wait 120 seconds (retry-after), longer than the 60 seconds left."
+assert_output_contains "giving up: no time left for another attempt within the time limit of 60 seconds. Last answer: HTTP 503."
+finish_test "a retry-after past the time limit stops without waiting"
+
+new_stub retry-after-date
+queue 200 "$(file_body abc old)"
+queue 503 "$(error_body 'Service unavailable')" $'retry-after: Wed, 21 Oct 2026 07:28:00 GMT'
+queue 200 "$(file_body abc old)"
+queue 200 "$PUT_OK"
+push
+assert_eq rc "$RC" 0
+(( $(sleep_n 1) <= 2 )) || fail "wait 1: $(sleep_n 1) is above the first backoff ceiling of 2"
+assert_output_lacks "(retry-after:"
+finish_test "a retry-after that is not a number of seconds is ignored"
+
+new_stub put-429-retry-after
+queue 200 "$(file_body abc old)"
+queue 429 "$(error_body 'API rate limit exceeded')" $'retry-after: 1'
+push
+assert_eq rc "$RC" 1
+assert_eq calls "$(calls)" 2
+assert_eq sleeps "$(sleeps)" 0
+finish_test "429 stops at once even with a short retry-after"
+
+# --- backoff ----------------------------------------------------------------------------------------------------
+
+ceilings() {
+    local n
+    for n in 1 2 3 4 5 6 7 30; do backoff_ceiling "$n"; done | tr '\n' ' '
+}
+
+# distinct_delays ATTEMPT: every value 500 draws of backoff_delay produced.
+distinct_delays() {
+    local i
+    for ((i = 0; i < 500; i++)); do
+        backoff_delay "$1"
+        echo "$BACKOFF_DELAY"
+    done | sort -n | uniq | tr '\n' ' '
+}
+
+new_stub backoff-ceiling
+run_lib ceilings
+assert_eq ceilings "$OUTPUT" "2 4 8 16 32 60 60 60 "
+finish_test "backoff_ceiling doubles from 2 seconds up to the 60 second cap"
+
+new_stub backoff-delay
+run_lib distinct_delays 3
+assert_eq "delays for attempt 3" "$OUTPUT" "0 1 2 3 4 5 6 7 8 "
+finish_test "backoff_delay draws from 0 to the ceiling (full jitter)"
 
 # --- file_exists_via_api ----------------------------------------------------------------------------------------
 
@@ -344,7 +467,26 @@ queue 503 "x"
 READ_MAX_ATTEMPTS=2 run_lib file_exists_via_api "$PATH_A" "$TOKEN"
 assert_eq rc "$RC" 2
 assert_eq calls "$(calls)" 2
+assert_eq sleeps "$(sleeps)" 1
 finish_test "file_exists_via_api: gives up after the last attempt"
+
+new_stub exists-retry-after
+queue 503 "$(error_body 'Service unavailable')" $'retry-after: 20'
+queue 200 "$(file_body abc 'kind: Deployment')"
+run_lib file_exists_via_api "$PATH_A" "$TOKEN"
+assert_eq rc "$RC" 0
+assert_eq "wait 1" "$(sleep_n 1)" 20
+assert_output_contains "Reading $PATH_A failed, retrying in 20 seconds (retry-after: 20)..."
+finish_test "file_exists_via_api: honours retry-after"
+
+new_stub exists-time-limit
+queue 503 "$(error_body 'Service unavailable')"
+slow 40
+PUSH_TIME_LIMIT_SECONDS=30 run_lib file_exists_via_api "$PATH_A" "$TOKEN"
+assert_eq rc "$RC" 2
+assert_eq calls "$(calls)" 1
+assert_eq sleeps "$(sleeps)" 0
+finish_test "file_exists_via_api: stops at the time limit"
 
 # --- fetch_installation_token -----------------------------------------------------------------------------------
 

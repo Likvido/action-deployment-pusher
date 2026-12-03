@@ -33,6 +33,12 @@ if [[ ! -f "$response.status" ]]; then
     exit 7
 fi
 
+# A .seconds file moves the fake clock (see the sleep stub) forward, as a slow response would.
+if [[ -f "$response.seconds" ]]; then
+    clock=$(cat "$STUB_DIR/clock" 2>/dev/null || echo 1764755000)
+    echo $((clock + $(cat "$response.seconds"))) > "$STUB_DIR/clock"
+fi
+
 # A non-zero .rc makes curl fail after printing .status: 000 for no response, a real status for a cut-off transfer.
 rc=$(cat "$response.rc" 2>/dev/null || echo 0)
 status=$(cat "$response.status")
