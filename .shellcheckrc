@@ -1,0 +1,3 @@
+source-path=SCRIPTDIR
+# Variables shared between sourced files, and sed for prefixing lines, are intended.
+disable=SC2001,SC2034,SC2329

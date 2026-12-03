@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Stub curl for the tests. Answers call n with the response queued in $STUB_DIR/responses/n.* and logs each call
+# to $STUB_DIR/calls.log.
+method=GET out="" headers_out="" data="" url=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -X) method=$2; shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        -D) headers_out=$2; shift 2 ;;
+        -d) data=$2; shift 2 ;;
+        -w | -H) shift 2 ;;
+        -s | -S) shift ;;
+        -*) echo "stub curl: unexpected option $1" >&2; exit 98 ;;
+        *) url=$1; shift ;;
+    esac
+done
+
+n=$(( $(cat "$STUB_DIR/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STUB_DIR/count"
+
+if [[ -n "$data" ]]; then
+    echo "$data" > "$STUB_DIR/request-$n.json"
+    echo "$method $url sha=$(jq -r '.sha // "none"' <<< "$data")" >> "$STUB_DIR/calls.log"
+else
+    echo "$method $url" >> "$STUB_DIR/calls.log"
+fi
+
+response="$STUB_DIR/responses/$n"
+if [[ ! -f "$response.status" ]]; then
+    echo "stub curl: no response queued for call $n ($method $url)" >&2
+    echo "$n" >> "$STUB_DIR/unexpected"
+    printf '000'
+    exit 7
+fi
+
+rc=$(cat "$response.rc" 2>/dev/null || echo 0)
+if [[ "$rc" -ne 0 ]]; then
+    printf '000'
+    exit "$rc"
+fi
+
+status=$(cat "$response.status")
+if [[ -n "$out" ]]; then
+    cp "$response.body" "$out"
+fi
+if [[ -n "$headers_out" ]]; then
+    {
+        printf 'HTTP/2 %s\r\n' "$status"
+        sed 's/$/\r/' "$response.headers"
+        printf '\r\n'
+    } > "$headers_out"
+fi
+printf '%s' "$status"

@@ -47,6 +47,14 @@ jobs:
 
 For more detailed information about creating and managing GitHub Apps, please refer to the [GitHub Developer documentation](https://developer.github.com/apps/).
 
+## Failures
+
+When GitHub refuses a read or a write, the step logs the HTTP status, GitHub's message, the response body and any `retry-after`, `x-ratelimit-*` and `x-github-request-id` response headers. It retries only what a new attempt can fix: no response, 5xx, 409 (the file changed since it was read) and 422 about the file SHA, up to 20 attempts for a push and 5 for the first read of the deployment file. Anything else, including 403 and 429 (GitHub's rate limits), fails the step at once. A failed push always fails the step.
+
+## Tests
+
+`bash tests/run-tests.sh` runs the tests against a stubbed `curl`. They need `jq`, `yq` and `openssl`, and run on every pull request.
+
 # Releasing new version
 
 Either create the new release + new version tag directly in the Github UI, or create it like this:
