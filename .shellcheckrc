@@ -1,0 +1,4 @@
+source-path=SCRIPTDIR
+# Intended: variables shared between sourced files, sed for prefixing lines, functions overridden in tests, and
+# exports inside the tests' $(...) subshells. SC2317 and SC2329 are the old and new codes for the same check.
+disable=SC2001,SC2030,SC2031,SC2034,SC2317,SC2329
