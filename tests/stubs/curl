@@ -33,13 +33,14 @@ if [[ ! -f "$response.status" ]]; then
     exit 7
 fi
 
+# A non-zero .rc makes curl fail after printing .status: 000 for no response, a real status for a cut-off transfer.
 rc=$(cat "$response.rc" 2>/dev/null || echo 0)
+status=$(cat "$response.status")
 if [[ "$rc" -ne 0 ]]; then
-    printf '000'
+    printf '%s' "$status"
     exit "$rc"
 fi
 
-status=$(cat "$response.status")
 if [[ -n "$out" ]]; then
     cp "$response.body" "$out"
 fi

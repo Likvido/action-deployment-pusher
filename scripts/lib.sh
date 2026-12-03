@@ -47,7 +47,8 @@ github_request() {
 
     RESPONSE_CURL_RC=0
     RESPONSE_STATUS=$(curl "${args[@]}" "$url") || RESPONSE_CURL_RC=$?
-    if ! [[ "$RESPONSE_STATUS" =~ ^[0-9]{3}$ ]]; then
+    # A transfer cut off after the status line leaves a status but an incomplete body: treat it as no response.
+    if [[ $RESPONSE_CURL_RC -ne 0 ]] || ! [[ "$RESPONSE_STATUS" =~ ^[0-9]{3}$ ]]; then
         RESPONSE_STATUS="000"
     fi
 }
@@ -89,7 +90,14 @@ is_retryable_response() {
 stop_reason() {
     case "$RESPONSE_STATUS" in
         403 | 429) echo "GitHub refused the request with HTTP $RESPONSE_STATUS, often a rate limit; more requests would only make it last longer" ;;
-        *) echo "GitHub answered HTTP $RESPONSE_STATUS, and a new attempt will not change that" ;;
+        2??) echo "GitHub's HTTP $RESPONSE_STATUS answer could not be used, see the lines above" ;;
+        *)
+            if is_retryable_response; then
+                echo "the last attempt failed too, see the lines above"
+            else
+                echo "GitHub answered HTTP $RESPONSE_STATUS, and a new attempt will not change that"
+            fi
+            ;;
     esac
 }
 

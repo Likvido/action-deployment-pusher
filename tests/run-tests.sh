@@ -37,6 +37,14 @@ queue_curl_error() {
     echo "$1" > "$STUB_DIR/responses/$QUEUED.rc"
 }
 
+# queue_cut_off STATUS EXIT_CODE: GitHub sent a status line, then the transfer broke off.
+queue_cut_off() {
+    QUEUED=$((QUEUED + 1))
+    echo "$1" > "$STUB_DIR/responses/$QUEUED.status"
+    printf '{"sha":"ab' > "$STUB_DIR/responses/$QUEUED.body"
+    echo "$2" > "$STUB_DIR/responses/$QUEUED.rc"
+}
+
 file_body() {
     jq -n --arg sha "$1" --arg content "$(printf '%s' "$2" | base64 | tr -d '\n')" '{sha: $sha, content: $content}'
 }
@@ -233,6 +241,17 @@ assert_eq rc "$RC" 0
 assert_output_contains "no HTTP response from GitHub (curl exit code 28)"
 finish_test "a network error is retried"
 
+new_stub get-cut-off
+queue_cut_off 200 18
+queue 200 "$(file_body abc old)"
+queue 200 "$PUT_OK"
+push
+assert_eq rc "$RC" 0
+assert_eq calls "$(calls)" 3
+assert_call 3 "PUT $CONTENTS_URL sha=abc"
+assert_output_contains "no HTTP response from GitHub (curl exit code 18)"
+finish_test "a read cut off after the status line is retried"
+
 new_stub put-other-4xx
 queue 200 "$(file_body abc old)"
 queue 404 "$(error_body 'Not Found')"
@@ -424,6 +443,20 @@ assert_eq rc "$RC" 1
 assert_eq calls "$(calls)" 4
 assert_output_contains "Error: Failed to update deployment file"
 finish_test "main: a 429 on the push fails the step"
+
+new_stub main-read-exhausted
+queue 201 "{\"token\":\"$TOKEN\"}"
+queue 503 "x"
+queue 503 "x"
+queue 503 "x"
+queue 503 "x"
+queue 503 "x"
+run_main
+assert_eq rc "$RC" 1
+assert_eq calls "$(calls)" 6
+assert_output_contains "::error::Could not read $DIR/deployment.yaml: the last attempt failed too"
+assert_output_lacks "add-deployment-here"
+finish_test "main: a read that keeps failing fails the step and writes no placeholder"
 
 new_stub main-given-file-missing
 queue 201 "{\"token\":\"$TOKEN\"}"

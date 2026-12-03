@@ -49,7 +49,7 @@ For more detailed information about creating and managing GitHub Apps, please re
 
 ## Failures
 
-When GitHub refuses a read or a write, the step logs the HTTP status, GitHub's message, the response body and any `retry-after`, `x-ratelimit-*` and `x-github-request-id` response headers. It retries only what a new attempt can fix: no response, 5xx, 409 (the file changed since it was read) and 422 about the file SHA, up to 20 attempts for a push and 5 for the first read of the deployment file. Anything else, including 403 and 429 (GitHub's rate limits), fails the step at once. A failed push always fails the step.
+When GitHub refuses a read or a write, the step logs the HTTP status, GitHub's message, the response body and any `retry-after`, `x-ratelimit-*` and `x-github-request-id` response headers. It retries only what a new attempt can fix: no complete response, 5xx, 409 (the file changed since it was read) and 422 about the file SHA, up to 20 attempts for a push and 5 for the first read of a file. Anything else, including 403 and 429 (GitHub's rate limits), stops at once. A failure to read or push the deployment file or the placeholder fails the step; the annotation on `fake-cronjob.yaml` stays best effort.
 
 ## Tests
 
